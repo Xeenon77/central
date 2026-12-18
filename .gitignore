@@ -1,0 +1,6 @@
+/target
+
+# Your own copy of the app and your project list
+/Central.exe
+/projects.json
+/state.json
