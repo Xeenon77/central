@@ -21,7 +21,8 @@ Now click a project to start it in its own terminal window. Right-click it to st
 - **Recognizes** Node (npm, pnpm, yarn, bun), Python (uv, venv), Rust, Go, Docker Compose and `start` / `run` scripts.
   For anything else, you type the start command once.
 - **Your most used projects** move to the top.
-- **Tiny:** one 0.5 MB exe that uses about 2 MB of memory and no CPU while idle. No telemetry, no background work.
+- **Tiny:** one 61 KB exe that uses about 2 MB of memory and no CPU while idle. No telemetry, no background work, no
+  update popups.
 - **Remove it** by turning off *Start with Windows*, then deleting the exe and `%APPDATA%\Central`.
 
 ## Customize

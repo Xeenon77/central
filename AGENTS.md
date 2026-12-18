@@ -66,9 +66,12 @@ It is the user's own list and is not in git. If it doesn't exist yet, create it 
 
 ## Changing Central itself
 
-Rust and raw Win32, no UI framework. `src/main.rs` is the window and tray icon, `menu.rs` the menus, `config.rs` the
-JSON files and start command detection, `launch.rs` the terminal windows, `icons.rs` the drawing.
+Rust and raw Win32, with no UI framework and no standard library (`std` alone would triple the exe). `src/main.rs` is the
+window and tray icon, `menu.rs` the menus, `config.rs` the project list and start command detection, `launch.rs` the
+terminal windows, `icons.rs` the drawing, `json.rs` the JSON parser, and `sys.rs` everything else that Windows provides.
+Tests do use `std`.
 
 Before you finish: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
-Keep it small: nothing may run while the menu is closed (no polling, no file watchers), and think twice before adding
-a dependency.
+Keep it small: nothing may run while the menu is closed (no polling, no file watchers), and don't add dependencies.
+Use `cat!` instead of `format!`, which pulls in a lot of code. Compare the size of `target\release\Central.exe` before and
+after your change.

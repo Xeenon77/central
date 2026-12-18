@@ -1,58 +1,66 @@
 //! Central: a tiny Windows tray menu that starts your local projects.
 //!
-//! Plain Win32, no UI framework. Nothing runs while the menu is closed: `projects.json` is read
-//! each time the menu opens, and there are no timers or file watchers.
+//! Plain Win32: no UI framework and no standard library (see `sys.rs`). Nothing runs while the menu
+//! is closed: `projects.json` is read each time it opens, and there are no timers or file watchers.
+#![cfg_attr(not(test), no_std, no_main)]
 #![windows_subsystem = "windows"]
+
+extern crate alloc;
 
 mod config;
 mod icons;
+mod json;
 mod launch;
 mod menu;
+mod sys;
 
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 use config::{Project, State};
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::process::Child;
-use std::ptr::{null, null_mut};
+use core::cell::{Cell, RefCell};
+use core::ptr::{null, null_mut};
+use sys::{w, MainThread, Process};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows_sys::Win32::UI::Input::Ime::ImmDisableIME;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const APP: &str = "Central";
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_OPEN_URL: u32 = WM_APP + 2;
+const WM_ADD_FOLDER: u32 = WM_APP + 3;
 const RETRY_TIMER: usize = 1;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 struct App {
-    base: PathBuf, // folder holding projects.json and state.json
-    root: PathBuf, // folder holding the projects
+    base: String, // folder holding projects.json and state.json
+    root: String, // folder holding the projects
     state: State,
-    running: HashMap<String, Child>,
+    running: Vec<(String, Process)>,
     shown: Vec<Project>, // projects in menu order, for the open menu
 }
 
-thread_local! {
-    static STATE: RefCell<Option<App>> = const { RefCell::new(None) };
-    static MAIN: Cell<HWND> = const { Cell::new(null_mut()) };
-    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
-    static RETRIES: Cell<u32> = const { Cell::new(0) };
+impl App {
+    fn is_running(&self, name: &str) -> bool {
+        self.running.iter().any(|r| r.0 == name)
+    }
 }
+
+static STATE: MainThread<RefCell<Option<App>>> = MainThread(RefCell::new(None));
+static MAIN: MainThread<Cell<HWND>> = MainThread(Cell::new(null_mut()));
+static TASKBAR_CREATED: MainThread<Cell<u32>> = MainThread(Cell::new(0));
+static RETRIES: MainThread<Cell<u32>> = MainThread(Cell::new(0));
 
 /// Borrow the app state. Returns None if it is already borrowed (re-entrant message), never panics.
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut a| a.as_mut().map(f)))
-}
-
-/// A null-terminated UTF-16 string for Win32.
-fn w(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+    let mut state = STATE.try_borrow_mut().ok()?;
+    state.as_mut().map(f)
 }
 
 fn message(text: &str, flags: u32) -> i32 {
@@ -119,8 +127,7 @@ fn set_autostart(on: bool) {
         };
         let name = w(APP);
         if on {
-            let exe = std::env::current_exe().unwrap_or_default();
-            let value = w(&format!("\"{}\"", exe.display()));
+            let value = w(&cat!("\"", sys::exe_path(), "\""));
             let bytes = (value.len() * 2) as u32;
             RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, value.as_ptr().cast(), bytes);
         } else {
@@ -133,8 +140,8 @@ fn set_autostart(on: bool) {
 // ---------- tray icon ----------
 
 unsafe fn notify_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = 1;
     nid
@@ -201,6 +208,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             shell_open(&url);
             0
         }
+        WM_ADD_FOLDER => {
+            menu::add_project(&Box::from_raw(wparam as *mut String));
+            0
+        }
         WM_DESTROY => {
             Shell_NotifyIconW(NIM_DELETE, &notify_data(hwnd));
             PostQuitMessage(0);
@@ -219,8 +230,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
+#[cfg(test)]
 fn main() {
+    run();
+}
+
+fn run() {
     unsafe {
+        // This thread only shows menus and messages. Without text input, Windows loads fewer DLLs.
+        ImmDisableIME(0);
+
         let mutex = CreateMutexW(null(), FALSE, w("Local\\CentralTrayLauncher").as_ptr());
         if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
             message(
@@ -234,17 +253,17 @@ fn main() {
         }
 
         let base = config::find_base();
-        STATE.set(Some(App {
+        *STATE.borrow_mut() = Some(App {
             root: base.clone(),
             state: State::load(&base),
             base,
-            running: HashMap::new(),
+            running: Vec::new(),
             shown: Vec::new(),
-        }));
+        });
 
         let instance = GetModuleHandleW(null());
         let class = w("CentralTray");
-        let mut wc: WNDCLASSW = std::mem::zeroed();
+        let mut wc: WNDCLASSW = core::mem::zeroed();
         wc.lpfnWndProc = Some(wndproc);
         wc.hInstance = instance;
         wc.lpszClassName = class.as_ptr();
@@ -268,7 +287,7 @@ fn main() {
         ensure_tray_icon(hwnd);
         K32EmptyWorkingSet(GetCurrentProcess());
 
-        let mut msg: MSG = std::mem::zeroed();
+        let mut msg: MSG = core::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

@@ -22,7 +22,13 @@ fn main() {
     winresource::WindowsResource::new()
         .set_icon("assets/icon.ico")
         .set("ProductName", "Central")
-        .set_manifest(MANIFEST)
+        .set_manifest(
+            &MANIFEST
+                .lines()
+                .map(str::trim)
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
         .compile()
         .expect("could not embed the icon and manifest (is the Windows SDK installed?)");
 }

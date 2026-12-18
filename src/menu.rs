@@ -1,18 +1,24 @@
 //! The tray menu, and the right-click menu of each project.
 
 use crate::config::{self, Project, FREQUENT};
+use crate::json::Json;
 use crate::launch::{self, Mode};
-use crate::{confirm, icons, message, set_autostart, shell_open, w, with, APP};
-use std::cell::Cell;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::ptr::{null, null_mut};
+use crate::sys::{self, w, MainThread};
+use crate::{
+    cat, confirm, icons, message, set_autostart, shell_open, with, APP, MAIN, WM_ADD_FOLDER,
+};
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::cell::Cell;
+use core::ffi::c_void;
+use core::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const ID_ADD: u32 = 1;
@@ -47,11 +53,9 @@ impl Action {
     }
 }
 
-thread_local! {
-    static MENU: Cell<HMENU> = const { Cell::new(null_mut()) };
-    /// The action picked in a project's right-click menu, run once the main menu has closed.
-    static PICKED: Cell<Option<(usize, Action)>> = const { Cell::new(None) };
-}
+static MENU: MainThread<Cell<HMENU>> = MainThread(Cell::new(null_mut()));
+/// The action picked in a project's right-click menu, run once the main menu has closed.
+static PICKED: MainThread<Cell<Option<(usize, Action)>>> = MainThread(Cell::new(None));
 
 unsafe fn add_item(menu: HMENU, id: u32, label: &str, flags: u32) {
     let text = w(&label.replace('&', "&&"));
@@ -63,8 +67,8 @@ unsafe fn add_separator(menu: HMENU) {
 }
 
 unsafe fn set_bitmap(menu: HMENU, id: u32, bitmap: HBITMAP) {
-    let mut info: MENUITEMINFOW = std::mem::zeroed();
-    info.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+    let mut info: MENUITEMINFOW = core::mem::zeroed();
+    info.cbSize = size_of::<MENUITEMINFOW>() as u32;
     info.fMask = MIIM_BITMAP;
     info.hbmpItem = bitmap;
     SetMenuItemInfoW(menu, id, FALSE, &info);
@@ -87,11 +91,11 @@ unsafe fn follow_system_theme() {
         return;
     }
     if let Some(f) = GetProcAddress(uxtheme, 135 as *const u8) {
-        let set_preferred_app_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+        let set_preferred_app_mode: extern "system" fn(i32) -> i32 = core::mem::transmute(f);
         set_preferred_app_mode(ALLOW_DARK);
     }
     if let Some(f) = GetProcAddress(uxtheme, 136 as *const u8) {
-        let flush_menu_themes: extern "system" fn() = std::mem::transmute(f);
+        let flush_menu_themes: extern "system" fn() = core::mem::transmute(f);
         flush_menu_themes();
     }
 }
@@ -101,13 +105,12 @@ pub unsafe fn show(hwnd: HWND) {
         return; // already open
     }
     let Some(error) = with(|app| {
-        app.running.retain(|_, c| matches!(c.try_wait(), Ok(None)));
+        app.running.retain(|(_, process)| process.is_running());
         app.shown.clear();
         match config::load(&app.base) {
-            Ok((root, mut projects)) => {
-                app.state.sort(&mut projects);
+            Ok((root, projects)) => {
                 app.root = root;
-                app.shown = projects;
+                app.shown = app.state.sort(projects);
                 None
             }
             Err(e) => Some(e),
@@ -152,11 +155,13 @@ pub unsafe fn show(hwnd: HWND) {
     }
 
     match id {
-        ID_ADD => add_project(),
+        ID_ADD => {
+            CreateThread(null(), 0, Some(pick_folder), null(), 0, null_mut());
+        }
         ID_EDIT => edit_config(),
         ID_ROOT => {
             if let Some(root) = with(|a| a.root.clone()) {
-                shell_open(&root.to_string_lossy());
+                shell_open(&root);
             }
         }
         ID_AUTOSTART => set_autostart(!autostart),
@@ -188,16 +193,16 @@ unsafe fn add_projects(menu: HMENU, app: &mut crate::App) -> Vec<HBITMAP> {
         after_frequent = frequent;
 
         let dir = p.path(&app.root);
-        let installed = dir.exists();
+        let installed = sys::exists(&dir);
         let status = if !installed {
             "   (not installed)"
-        } else if app.running.contains_key(&p.name) {
+        } else if app.is_running(&p.name) {
             "   (running)"
         } else {
             ""
         };
         let id = ID_PROJECT + i as u32;
-        add_item(menu, id, &format!("{}{status}", p.name), 0);
+        add_item(menu, id, &cat!(p.name, status), 0);
         let bitmap = icons::project(p, &dir, installed, size);
         set_bitmap(menu, id, bitmap);
         bitmaps.push(bitmap);
@@ -224,7 +229,7 @@ pub unsafe fn show_actions(hwnd: HWND, menu: HMENU, position: usize) {
         let flags = if enabled { 0 } else { MF_GRAYED };
         add_item(actions, ID_ACTION + action as u32, label, flags);
     };
-    if p.path(&root).exists() {
+    if sys::exists(&p.path(&root)) {
         if running {
             add(Action::Stop, "Stop", true);
             add(Action::Restart, "Restart", true);
@@ -262,10 +267,10 @@ pub unsafe fn show_actions(hwnd: HWND, menu: HMENU, position: usize) {
 // ---------- what the items do ----------
 
 /// A project in the menu, the projects root, and whether it is running.
-fn project(index: usize) -> Option<(Project, PathBuf, bool)> {
+fn project(index: usize) -> Option<(Project, String, bool)> {
     with(|a| {
         let p = a.shown.get(index)?.clone();
-        let running = a.running.contains_key(&p.name);
+        let running = a.is_running(&p.name);
         Some((p, a.root.clone(), running))
     })
     .flatten()
@@ -283,25 +288,27 @@ fn click(index: usize) {
         return;
     };
     let dir = p.path(&root);
-    if !dir.exists() {
+    if !sys::exists(&dir) {
         let Some(repo) = &p.repo else {
-            let text = format!(
-                "{} was not found:\n{}\n\nAdd a \"repo\" to it in projects.json to install it from there.",
-                p.name,
-                dir.display()
-            );
+            let help = "\n\nAdd a \"repo\" to it in projects.json to install it from there.";
+            let text = cat!(p.name, " was not found:\n", dir, help);
             message(&text, MB_ICONINFORMATION);
             return;
         };
-        if confirm(&format!(
-            "Install {}?\n\nThis clones {repo}\ninto {}\nand runs its setup in a terminal window.",
+        let text = cat!(
+            "Install ",
             p.name,
-            dir.display()
-        )) {
+            "?\n\nThis clones ",
+            repo,
+            "\ninto ",
+            dir,
+            "\nand runs its setup in a terminal window."
+        );
+        if confirm(&text) {
             run(&p, &root, Action::Install);
         }
     } else if running {
-        if confirm(&format!("{} is already running.\n\nRestart it?", p.name)) {
+        if confirm(&cat!(p.name, " is already running.\n\nRestart it?")) {
             run(&p, &root, Action::Restart);
         }
     } else if p.start.is_some() {
@@ -311,7 +318,7 @@ fn click(index: usize) {
     }
 }
 
-fn run(p: &Project, root: &Path, action: Action) {
+fn run(p: &Project, root: &str, action: Action) {
     match action {
         Action::Start => launch::launch(p, root, Mode::Start),
         Action::Restart => {
@@ -326,15 +333,18 @@ fn run(p: &Project, root: &Path, action: Action) {
             shell_open(p.url.as_deref().unwrap_or_default());
         }
         Action::Folder => {
-            shell_open(&p.path(root).to_string_lossy());
+            shell_open(&p.path(root));
         }
         Action::GitHub => {
             shell_open(&launch::repo_page(p.repo.as_deref().unwrap_or_default()));
         }
         Action::Remove => {
-            let text = format!(
-                "Remove {} from {APP}?\n\nIts folder stays on your disk.",
-                p.name
+            let text = cat!(
+                "Remove ",
+                p.name,
+                " from ",
+                APP,
+                "?\n\nIts folder stays on your disk."
             );
             if confirm(&text) {
                 report(with(|a| config::remove(&a.base, &p.name)).unwrap_or(Ok(())));
@@ -343,37 +353,41 @@ fn run(p: &Project, root: &Path, action: Action) {
     }
 }
 
-/// Pick a folder, show what was detected, and add it.
-fn add_project() {
-    let Some(dir) = rfd::FileDialog::new()
-        .set_title("Choose a project folder")
-        .pick_folder()
-    else {
-        return;
-    };
-    let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+/// Thread: the folder picker. It has text fields, and the main thread has text input turned off.
+unsafe extern "system" fn pick_folder(_: *mut c_void) -> u32 {
+    if let Some(dir) = sys::pick_folder("Choose a project folder") {
+        let dir = Box::into_raw(Box::new(dir));
+        PostMessageW(MAIN.get(), WM_ADD_FOLDER, dir as usize, 0);
+    }
+    0
+}
+
+/// Show what was detected in a folder, and add it.
+pub fn add_project(dir: &str) {
+    let name = dir.rsplit('\\').next().unwrap_or_default();
+    if name.is_empty() {
         return; // a whole drive
-    };
-    if with(|a| a.shown.iter().any(|p| p.name.eq_ignore_ascii_case(&name))).unwrap_or(false) {
-        message(
-            &format!("{name} is already in the list."),
-            MB_ICONINFORMATION,
-        );
+    }
+    if with(|a| a.shown.iter().any(|p| p.name.eq_ignore_ascii_case(name))).unwrap_or(false) {
+        message(&cat!(name, " is already in the list."), MB_ICONINFORMATION);
         return;
     }
-    let entry = config::describe(&name, &dir);
-    let start = entry["start"].as_str().map(str::to_string);
-    let text = match &start {
-        Some(start) => format!("Add {name}?\n\nIt starts with: {start}"),
-        None => format!(
-            "Add {name}?\n\nNo start command was recognized. Fill in \"start\" in projects.json, which opens next."
+    let entry = config::describe(name, dir);
+    let start = entry.get("start").and_then(Json::as_text);
+    let recognized = start.is_some();
+    let text = match start {
+        Some(start) => cat!("Add ", name, "?\n\nIt starts with: ", start),
+        None => cat!(
+            "Add ",
+            name,
+            "?\n\nNo start command was recognized. Fill in \"start\" in projects.json, which opens next."
         ),
     };
     if !confirm(&text) {
         return;
     }
-    let result = with(|a| config::add(&a.base, entry, &dir)).unwrap_or(Ok(()));
-    if result.is_ok() && start.is_none() {
+    let result = with(|a| config::add(&a.base, entry, dir)).unwrap_or(Ok(()));
+    if result.is_ok() && !recognized {
         edit_config();
     }
     report(result);
@@ -387,7 +401,7 @@ fn edit_config() {
         report(config::edit(&base, |_, _| {}));
     }
     let path = config::file(&base);
-    if !shell_open(&path.to_string_lossy()) {
-        let _ = Command::new("notepad.exe").arg(&path).spawn();
+    if !shell_open(&path) {
+        sys::spawn("notepad.exe", &[&path], None, 0);
     }
 }
